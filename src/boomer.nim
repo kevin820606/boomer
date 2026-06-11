@@ -8,9 +8,11 @@ import x11/xlib,
        x11/x,
        x11/xutil,
        x11/keysym,
-       x11/xrandr,
        x11/cursorfont
-import opengl, opengl/glx
+import nimgl/[glfw, opengl]
+
+proc glfwGetX11Display(): PDisplay {.importc: "glfwGetX11Display".}
+proc glfwGetX11Window(window: GLFWWindow): Window {.importc: "glfwGetX11Window".}
 import la
 import strutils
 import math
@@ -41,7 +43,7 @@ else:
 proc newShader(shader: Shader, kind: GLenum): GLuint =
   result = glCreateShader(kind)
   var shaderArray = allocCStringArray([shader.content])
-  glShaderSource(result, 1, shaderArray, nil)
+  glShaderSource(result, 1, cast[ptr cstring](shaderArray), nil)
   glCompileShader(result)
   deallocCStringArray(shaderArray)
 
@@ -175,9 +177,64 @@ proc xElevenErrorHandler(display: PDisplay, errorEvent: PXErrorEvent): cint{.cde
   discard XGetErrorText(display, errorEvent.error_code.cint, cast[cstring](addr errorMessage), CAPACITY)
   echo "X ELEVEN ERROR: ", $(cast[cstring](addr errorMessage))
 
+
+var
+  g_config: Config
+  g_configFile: string
+  g_camera = Camera(scale: 1.0)
+  g_mouse: Mouse
+  g_flashlight = Flashlight(isEnabled: false, radius: 200.0)
+  g_mirror = false
+  g_screenshot: Screenshot
+
+proc keyCallback(w: GLFWWindow, key: int32, scancode: int32, action: int32, mods: int32) {.cdecl.} =
+  if action == GLFWPress or action == GLFWRepeat:
+    proc scrollUp() =
+      if (mods and GLFWModControl) > 0 and g_flashlight.isEnabled:
+        g_flashlight.deltaRadius += INITIAL_FL_DELTA_RADIUS
+      else:
+        g_camera.deltaScale += g_config.scrollSpeed
+        g_camera.scalePivot = g_mouse.curr
+    proc scrollDown() =
+      if (mods and GLFWModControl) > 0 and g_flashlight.isEnabled:
+        g_flashlight.deltaRadius -= INITIAL_FL_DELTA_RADIUS
+      else:
+        g_camera.deltaScale -= g_config.scrollSpeed
+        g_camera.scalePivot = g_mouse.curr
+
+    case key
+    of GLFWKey.Equal: scrollUp()
+    of GLFWKey.Minus: scrollDown()
+    of GLFWKey.K0:
+      g_camera.scale = 1.0
+      g_camera.deltaScale = 0.0
+      g_camera.position = vec2(0.0'f32, 0.0)
+      g_camera.velocity = vec2(0.0'f32, 0.0)
+      g_mirror = false
+    of GLFWKey.Q, GLFWKey.Escape:
+      w.setWindowShouldClose(true)
+    of GLFWKey.M:
+      g_camera.position[0] += g_screenshot.image.width.float/g_camera.scale - 2*(g_mouse.curr[0]/g_camera.scale + g_camera.position[0])
+      g_mirror = not g_mirror
+    of GLFWKey.F:
+      g_flashlight.isEnabled = not g_flashlight.isEnabled
+    of GLFWKey.R:
+      if g_configFile.len > 0 and fileExists(g_configFile):
+        g_config = loadConfig(g_configFile)
+    else: discard
+
+proc scrollCallback(w: GLFWWindow, xoffset: float64, yoffset: float64) {.cdecl.} =
+  if yoffset > 0:
+    g_camera.deltaScale += g_config.scrollSpeed
+    g_camera.scalePivot = g_mouse.curr
+  elif yoffset < 0:
+    g_camera.deltaScale -= g_config.scrollSpeed
+    g_camera.scalePivot = g_mouse.curr
+
+
 proc main() =
   let boomerDir = getConfigDir() / "boomer"
-  var configFile = boomerDir / "config"
+  g_configFile = boomerDir / "config"
   var windowed = false
   var delaySec = 0.0
 
@@ -190,8 +247,8 @@ proc main() =
       quit """Usage: boomer [OPTIONS]
   -d, --delay <seconds: float>  delay execution of the program by provided <seconds>
   -h, --help                    show this help and exit
-      --new-config [filepath]   generate a new default config at [filepath]
-  -c, --config <filepath>       use config at <filepath>
+      --new-g_config [filepath]   generate a new default g_config at [filepath]
+  -c, --g_config <filepath>       use g_config at <filepath>
   -V, --version                 show the current version and exit
   -w, --windowed                windowed mode instead of fullscreen"""
     var i = 1
@@ -239,7 +296,7 @@ proc main() =
           versionQuit()
       of "--new-config":
         asOptionalParam(configName):
-          let newConfigPath = configName.get(configFile)
+          let newConfigPath = configName.get(g_configFile)
 
           createDir(newConfigPath.splitFile.dir)
           if newConfigPath.fileExists:
@@ -248,122 +305,73 @@ proc main() =
               quit "Disaster prevented"
 
           generateDefaultConfig(newConfigPath)
-          quit "Generated config at $#" % [newConfigPath]
+          quit "Generated g_config at $#" % [newConfigPath]
       of "-c", "--config":
         asParam(configParam):
-          configFile = configParam
+          g_configFile = configParam
       else:
         echo "Unknown flag `$#`" % [arg]
         usageQuit()
   sleep(floor(delaySec * 1000).int)
 
-  var config = defaultConfig
+  g_config = defaultConfig
 
-  if fileExists configFile:
-    config = loadConfig(configFile)
+  if fileExists g_configFile:
+    g_config = loadConfig(g_configFile)
   else:
-    stderr.writeLine configFile & " doesn't exist. Using default values. "
+    stderr.writeLine g_configFile & " doesn't exist. Using default values. "
 
-  echo "Using config: ", config
+  echo "Using config: ", g_config
 
-  var display = XOpenDisplay(nil)
-  if display == nil:
-    quit "Failed to open display"
-  defer:
-    discard XCloseDisplay(display)
-
-  discard XSetErrorHandler(xElevenErrorHandler)
-
-  when defined(select):
-    echo "Please select window:"
-    var trackingWindow = selectWindow(display)
-  else:
-    var trackingWindow = DefaultRootWindow(display)
-
-  var screenConfig = XRRGetScreenInfo(display, DefaultRootWindow(display))
-  let rate = XRRConfigCurrentRate(screenConfig)
-  echo "Screen rate: ", rate
-
-  let screen = XDefaultScreen(display)
-  var glxMajor, glxMinor: cint
-
-  if (not glXQueryVersion(display, glxMajor, glxMinor).bool or
-      (glxMajor == 1.cint and glxMinor < 3.cint) or
-      (glxMajor < 1.cint)):
-    quit "Invalid GLX version. Expected >=1.3"
-  echo("GLX version ", glxMajor, ".", glxMinor)
-  echo("GLX extension: ", glXQueryExtensionsString(display, screen))
-
-  var attrs = [
-    GLX_RGBA,
-    GLX_DEPTH_SIZE, 24,
-    GLX_DOUBLEBUFFER,
-    None
-  ]
-
-  var vi = glXChooseVisual(display, 0, addr attrs[0])
-  if vi == nil:
-    quit "No appropriate visual found"
-
-
-  echo "Visual ", vi.visualid, " selected"
-  var swa: XSetWindowAttributes
-  swa.colormap = XCreateColormap(display, DefaultRootWindow(display),
-                                 vi.visual, AllocNone)
-  swa.event_mask = ButtonPressMask or ButtonReleaseMask or
-                   KeyPressMask or KeyReleaseMask or
-                   PointerMotionMask or ExposureMask or ClientMessage
+  assert glfwInit()
+  glfwWindowHint(GLFWDecorated, GLFW_FALSE)
+  glfwWindowHint(GLFWFloating, GLFW_TRUE)
   if not windowed:
-    swa.override_redirect = 1
-    swa.save_under = 1
+    # Fullscreen-like borderless window
+    let monitor = glfwGetPrimaryMonitor()
+    let mode = getVideoMode(monitor)
+    glfwWindowHint(GLFWRedBits, mode.redBits)
+    glfwWindowHint(GLFWGreenBits, mode.greenBits)
+    glfwWindowHint(GLFWBlueBits, mode.blueBits)
+    glfwWindowHint(GLFWRefreshRate, mode.refreshRate)
 
-  var attributes: XWindowAttributes
-  discard XGetWindowAttributes(
-    display,
-    DefaultRootWindow(display),
-    addr attributes)
-  var win = XCreateWindow(
-    display, DefaultRootWindow(display),
-    0, 0, attributes.width.cuint, attributes.height.cuint, 0,
-    vi.depth, InputOutput, vi.visual,
-    CWColormap or CWEventMask or CWOverrideRedirect or CWSaveUnder, addr swa)
+  # Create window
+  let monitor = glfwGetPrimaryMonitor()
+  let mode = getVideoMode(monitor)
+  var rate = mode.refreshRate
+  if rate == 0: rate = 60
 
-  discard XMapWindow(display, win)
+  var w, h: int32
+  if windowed:
+    w = 800
+    h = 600
+  else:
+    w = mode.width
+    h = mode.height
 
-  var wmName = "boomer"
-  var wmClass = "Boomer"
-  var hints = XClassHint(res_name: wmName, res_class: wmClass)
+  let win = glfwCreateWindow(w, h, "boomer", nil, nil)
+  if win == nil: quit "Failed to create GLFW window"
+  
+  win.makeContextCurrent()
+  assert glInit()
 
-  discard XStoreName(display, win, wmName)
-  discard XSetClassHint(display, win, addr(hints))
+  let display: PDisplay = glfwGetX11Display()
+  let trackingWindow: Window = glfwGetX11Window(win)
 
-  var wmDeleteMessage = XInternAtom(
-    display, "WM_DELETE_WINDOW",
-    0.cint)
-
-  discard XSetWMProtocols(display, win,
-                          addr wmDeleteMessage, 1)
-
-  var glc = glXCreateContext(display, vi, nil, GL_TRUE.cint)
-  discard glXMakeCurrent(display, win, glc)
-
-  loadExtensions()
+  g_screenshot = newScreenshot(display, DefaultRootWindow(display))
+  defer: g_screenshot.destroy(display)
 
   var shaderProgram = newShaderProgram(vertexShader, fragmentShader)
 
-  var screenshot = newScreenshot(display, trackingWindow)
-  defer: screenshot.destroy(display)
-
-  let w = screenshot.image.width.float32
-  let h = screenshot.image.height.float32
+  let sw = g_screenshot.image.width.float32
+  let sh = g_screenshot.image.height.float32
   var
     vao, vbo, ebo: GLuint
     vertices_foo = [
-      # Position            Texture coords
-      [GLfloat    w,     0, 1.0, 1.0], # Top right
-      [GLfloat    w,     h, 1.0, 0.0], # Bottom right
-      [GLfloat    0,     h, 0.0, 0.0], # Bottom left
-      [GLfloat    0,     0, 0.0, 1.0]  # Top left
+      [GLfloat    sw,     0, 1.0, 1.0],
+      [GLfloat    sw,    sh, 1.0, 0.0],
+      [GLfloat    0,     sh, 0.0, 0.0],
+      [GLfloat    0,     0, 0.0, 1.0]
     ]
     indices = [GLuint(0), 1, 3,
                       1,  2, 3]
@@ -377,21 +385,15 @@ proc main() =
     glDeleteBuffers(1, addr ebo)
 
   glBindVertexArray(vao)
-
   glBindBuffer(GL_ARRAY_BUFFER, vbo)
-  glBufferData(GL_ARRAY_BUFFER, size = GLsizeiptr(sizeof(vertices_foo)),
-               addr vertices_foo, GL_STATIC_DRAW)
-
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-  glBufferData(GL_ELEMENT_ARRAY_BUFFER, size = GLsizeiptr(sizeof(indices)),
-               addr indices, GL_STATIC_DRAW);
+  glBufferData(GL_ARRAY_BUFFER, size = GLsizeiptr(sizeof(vertices_foo)), addr vertices_foo, GL_STATIC_DRAW)
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo)
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, size = GLsizeiptr(sizeof(indices)), addr indices, GL_STATIC_DRAW)
 
   var stride = GLsizei(vertices_foo[0].len * sizeof(GLfloat))
-
-  glVertexAttribPointer(0, 2, cGL_FLOAT, false, stride, cast[pointer](0))
+  glVertexAttribPointer(0, 2, EGL_FLOAT, false, stride, cast[pointer](0))
   glEnableVertexAttribArray(0)
-
-  glVertexAttribPointer(1, 2, cGL_FLOAT, false, stride, cast[pointer](2 * sizeof(GLfloat)))
+  glVertexAttribPointer(1, 2, EGL_FLOAT, false, stride, cast[pointer](2 * sizeof(GLfloat)))
   glEnableVertexAttribArray(1)
 
   var texture = 0.GLuint
@@ -399,196 +401,58 @@ proc main() =
   glActiveTexture(GL_TEXTURE0)
   glBindTexture(GL_TEXTURE_2D, texture)
 
-  glTexImage2D(GL_TEXTURE_2D,
-               0,
-               GL_RGB.GLint,
-               screenshot.image.width,
-               screenshot.image.height,
-               0,
-               # TODO(#13): the texture format is hardcoded
-               GL_BGRA,
-               GL_UNSIGNED_BYTE,
-               screenshot.image.data)
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB.GLint, g_screenshot.image.width, g_screenshot.image.height, 0, GL_BGRA, GL_UNSIGNED_BYTE, g_screenshot.image.data)
   glGenerateMipmap(GL_TEXTURE_2D)
-
   glUniform1i(glGetUniformLocation(shaderProgram, "tex".cstring), 0)
-
   glEnable(GL_TEXTURE_2D)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.GLint)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.GLint)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER.GLint)
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER.GLint)
 
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER)
+  var quitting = false
 
-  var
-    quitting = false
-    camera = Camera(scale: 1.0)
-    mouse: Mouse =
-      block:
-        let pos = getCursorPosition(display)
-        Mouse(curr: pos, prev: pos)
-    flashlight = Flashlight(
-      isEnabled: false,
-      radius: 200.0)
-    mirror = false
+  var mx, my: float64
+  win.getCursorPos(addr mx, addr my)
+  g_mouse.curr = vec2(mx.float32, my.float32)
+  g_mouse.prev = g_mouse.curr
 
   let dt = 1.0 / rate.float
-  var originWindow: Window
-  var revertToReturn: cint
-  discard XGetInputFocus(display, addr originWindow, addr revertToReturn)
-  while not quitting:
-    # TODO(#78): Is there a better solution to keep the focus always on the window?
-    if not windowed:
-      discard XSetInputFocus(display, win, RevertToParent, CurrentTime);
 
-    var wa: XWindowAttributes
-    discard XGetWindowAttributes(display, win, addr wa)
-    glViewport(0, 0, wa.width, wa.height)
+  discard win.setKeyCallback(keyCallback)
+  discard win.setScrollCallback(scrollCallback)
 
-    var xev: XEvent
-    while XPending(display) > 0:
-      discard XNextEvent(display, addr xev)
+  while not win.windowShouldClose():
+    var ww, hh: int32
+    win.getWindowSize(addr ww, addr hh)
+    glViewport(0, 0, ww, hh)
 
-      proc scrollUp() =
-        if (xev.xkey.state and ControlMask) > 0.uint32 and flashlight.isEnabled:
-          flashlight.deltaRadius += INITIAL_FL_DELTA_RADIUS
-        else:
-          camera.deltaScale += config.scrollSpeed
-          camera.scalePivot = mouse.curr
+    win.getCursorPos(addr mx, addr my)
+    g_mouse.curr = vec2(mx.float32, my.float32)
+    
+    let btnState = win.getMouseButton(GLFWMouseButton.Button1)
+    if btnState == GLFWPress:
+      if not g_mouse.drag:
+        g_mouse.prev = g_mouse.curr
+      g_mouse.drag = true
+      g_camera.velocity = vec2(0.0, 0.0)
+    else:
+      g_mouse.drag = false
 
-      proc scrollDown() =
-        if (xev.xkey.state and ControlMask) > 0.uint32 and flashlight.isEnabled:
-          flashlight.deltaRadius -= INITIAL_FL_DELTA_RADIUS
-        else:
-          camera.deltaScale -= config.scrollSpeed
-          camera.scalePivot = mouse.curr
+    if g_mouse.drag:
+      let delta = world(g_camera, g_mouse.prev) - world(g_camera, g_mouse.curr)
+      g_camera.position += delta
+      g_camera.velocity = delta * rate.float
+    g_mouse.prev = g_mouse.curr
 
-      case xev.theType
-      of Expose:
-        discard
+    glfwPollEvents()
 
-      of MotionNotify:
-        mouse.curr = vec2(xev.xmotion.x.float32,
-                          xev.xmotion.y.float32)
+    g_camera.update(g_config, dt, g_mouse, g_screenshot.image, vec2(ww.float32, hh.float32))
+    g_flashlight.update(dt)
 
-        if mouse.drag:
-          let delta = world(camera, mouse.prev) - world(camera, mouse.curr)
-          camera.position += delta
-          # delta is the distance the mouse traveled in a single
-          # frame. To turn the velocity into units/second we need to
-          # multiple it by FPS.
-          camera.velocity = delta * rate.float
+    g_screenshot.image.draw(g_camera, shaderProgram, vao, texture, vec2(ww.float32, hh.float32), g_mouse, g_flashlight, g_mirror)
 
-        mouse.prev = mouse.curr
+    win.swapBuffers()
 
-      of ClientMessage:
-        if cast[Atom](xev.xclient.data.l[0]) == wmDeleteMessage:
-          quitting = true
-
-      of KeyPress:
-        var key = XLookupKeysym(cast[PXKeyEvent](xev.addr), 0)
-        case key
-        of XK_EQUAL: scrollUp()
-        of XK_MINUS: scrollDown()
-        of XK_0:
-          camera.scale = 1.0
-          camera.deltaScale = 0.0
-          camera.position = vec2(0.0'f32, 0.0)
-          camera.velocity = vec2(0.0'f32, 0.0)
-          mirror = false
-        of XK_q, XK_Escape:
-          quitting = true
-        of XK_r:
-          if configFile.len > 0 and fileExists(configFile):
-            config = loadConfig(configFile)
-
-          when defined(developer):
-            if (xev.xkey.state and ControlMask) > 0.uint32:
-              echo "------------------------------"
-              echo "RELOADING SHADERS"
-              try:
-                reloadShader(vertexShader)
-                reloadShader(fragmentShader)
-                let newShaderProgram = newShaderProgram(vertexShader, fragmentShader)
-                glDeleteProgram(shaderProgram)
-                shaderProgram = newShaderProgram
-                echo "Shader program ID: ", shaderProgram
-              except GLerror:
-                echo "Could not reload the shaders"
-              echo "------------------------------"
-
-        of XK_m:
-          camera.position[0] += screenshot.image.width.float/camera.scale - 2*(mouse.curr[0]/camera.scale + camera.position[0])
-          mirror = not mirror
-
-        of XK_f:
-          flashlight.isEnabled = not flashlight.isEnabled
-        else:
-          discard
-
-      of ButtonPress:
-        case xev.xbutton.button
-        of Button1:
-          mouse.prev = mouse.curr
-          mouse.drag = true
-          camera.velocity = vec2(0.0, 0.0)
-        of Button4: scrollUp()
-        of Button5: scrollDown()
-        else:
-          discard
-
-      of ButtonRelease:
-        case xev.xbutton.button
-        of Button1:
-          mouse.drag = false
-        else:
-          discard
-      else:
-        discard
-
-    camera.update(config, dt, mouse, screenshot.image,
-                  vec2(wa.width.float32, wa.height.float32))
-    flashlight.update(dt)
-
-    screenshot.image.draw(camera, shaderProgram, vao, texture,
-                          vec2(wa.width.float32, wa.height.float32),
-                          mouse, flashlight, mirror)
-
-    glXSwapBuffers(display, win)
-    glFinish()
-
-    when defined(live):
-      screenshot.refresh(display, trackingWindow)
-      # TODO(#90): don't update the vbo on screenshot refresh
-      # I'm pretty sure we can avoid that if we make independent from
-      # the size of the window as it was in the beginning. (I simply did
-      # not expect this use case back then Kappa)
-      var
-        w = screenshot.image.width.float32
-        h = screenshot.image.height.float32
-        vertices = [
-          # Position                 Texture coords
-          [GLfloat    w,     0, 0.0, 1.0, 1.0], # Top right
-          [GLfloat    w,     h, 0.0, 1.0, 0.0], # Bottom right
-          [GLfloat    0,     h, 0.0, 0.0, 0.0], # Bottom left
-          [GLfloat    0,     0, 0.0, 0.0, 1.0]  # Top left
-        ]
-        indices = [GLuint(0), 1, 3,
-                   1,  2, 3]
-      glBindBuffer(GL_ARRAY_BUFFER, vbo)
-      glBufferData(GL_ARRAY_BUFFER, size = GLsizeiptr(sizeof(vertices)),
-                   addr vertices, GL_STATIC_DRAW)
-      glTexImage2D(GL_TEXTURE_2D,
-                   0,
-                   GL_RGB.GLint,
-                   screenshot.image.width,
-                   screenshot.image.height,
-                   0,
-                   # TODO(#13): the texture format is hardcoded
-                   GL_BGRA,
-                   GL_UNSIGNED_BYTE,
-                   screenshot.image.data)
-  discard XSetInputFocus(display, originWindow, RevertToParent, CurrentTime);
-  discard XSync(display, 0)
 
 main()
